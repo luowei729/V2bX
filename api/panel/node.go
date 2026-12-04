@@ -34,6 +34,7 @@ type NodeInfo struct {
 	Trojan      *TrojanNode
 	Tuic        *TuicNode
 	AnyTls      *AnyTlsNode
+	Flowtls     *FlowtlsNode
 	Hysteria    *HysteriaNode
 	Hysteria2   *Hysteria2Node
 	Common      *CommonNode
@@ -121,6 +122,20 @@ type TuicNode struct {
 type AnyTlsNode struct {
 	CommonNode
 	PaddingScheme []string `json:"padding_scheme,omitempty"`
+}
+
+// FlowtlsNode 是 FlowTLS 节点的自有参数。
+//
+// **没有 password 字段**：FlowTLS 的凭据按用户下发（用户 uuid 就是密码），
+// 由 AddUsers 逐个加进 inbound。节点级密码会让所有用户共用一条凭据，
+// 流量统计与限速会整体失效。
+//
+// ISNMark 为 0 表示两端各自从 password 派生（推荐值）。
+type FlowtlsNode struct {
+	CommonNode
+	UpMbps   int    `json:"up_mbps"`
+	DownMbps int    `json:"down_mbps"`
+	ISNMark  uint16 `json:"isn_mark"`
 }
 
 type HysteriaNode struct {
@@ -244,6 +259,18 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 		cm = &rsp.CommonNode
 		node.AnyTls = rsp
 		node.Security = Tls
+	case "flowtls":
+		rsp := &FlowtlsNode{}
+		err = json.Unmarshal(r.Body(), rsp)
+		if err != nil {
+			return nil, fmt.Errorf("decode flowtls params error: %s", err)
+		}
+		cm = &rsp.CommonNode
+		node.Flowtls = rsp
+		// FlowTLS 外层是伪 TLS、内层 QUIC 自签，两者都不依赖真证书，
+		// 所以这里必须声明 None：选 Tls 会触发 controller.requestCert()，
+		// 让 V2bX 去给一个「根本不做真 TLS 握手」的协议申请证书。
+		node.Security = None
 	case "hysteria":
 		rsp := &HysteriaNode{}
 		err = json.Unmarshal(r.Body(), rsp)
