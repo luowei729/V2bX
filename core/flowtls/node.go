@@ -120,6 +120,26 @@ func (f *Flowtls) AddNode(tag string, info *panel.NodeInfo, config *conf.Options
 		// 与 hysteria2 同一对：up 限本端发送，down 回给客户端限它的发送。
 		SendBPS:    mbpsToBPS(info.Flowtls.UpMbps),
 		ReceiveBPS: mbpsToBPS(info.Flowtls.DownMbps),
+		// OnStats 每 2 秒回调一次 QUIC 路径统计。
+		//
+		// **必须接**：这是排查「慢」与「丢包」的唯一数据源 ——
+		// rtt/srtt 看链路，cwnd/inflight 看窗口是否被压住，
+		// lost/loss_pct 看真实丢包，win_cap 看 Brutal 协商到了多少。
+		//
+		// 字段名与格式**逐字对齐 sing-box 适配层**（见其 inbound.go 的
+		// onStats）：同一个协议在两个宿主里日志长得不一样，运维就得
+		// 学两套，而这两处本来是同一次统计。
+		//
+		// 用 Debug 级：每 2 秒一行，常开会让日志被它刷满。
+		// 排查时把 Log.Level 调到 debug 即可。
+		OnStats: func(s ftquic.PathStats) {
+			log.WithField("tag", tag).Debugf(
+				"flowtls: QUIC 路径统计 peer=%s rtt=%v srtt=%v cwnd=%d inflight=%d "+
+					"sent=%d lost=%d loss_pct=%d win_cap=%d conns=%d",
+				s.Remote, s.RTT.Round(time.Millisecond), s.SmoothedRTT.Round(time.Millisecond),
+				s.Cwnd, s.InFlight, s.SentPackets, s.LostPackets,
+				s.LossPct, s.WinCap, s.Conns)
+		},
 	})
 	if err != nil {
 		cancel()

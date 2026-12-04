@@ -45,6 +45,18 @@ func (n *node) acceptLoop() {
 		}
 		// 凭据即用户标识（v2board 把 uuid 当密码下发）。
 		user := n.server.CredentialOf(conn)
+		// **连接级日志**：没有这几行，面板开 debug 也只能看到
+		// 「防火墙规则」与「节点已启动」，无法判断「到底有没有客户端连上来」。
+		//
+		// 粒度与其它 core 对齐（hysteria2 打 `inbound connection from/to`）：
+		// 一条 flowtls 连接就是一个客户端会话，不像流那样几十条。
+		// 用 Info 而不是 Debug：`Log.Level=error` 是生产默认值，
+		// 用户排查「连不上」时最先要的就是这行。
+		log.WithFields(log.Fields{
+			"tag":  n.tag,
+			"user": user,
+			"peer": conn.RemoteAddr().String(),
+		}).Info("flowtls: 新连接")
 		n.wg.Add(1)
 		go func() {
 			defer n.wg.Done()
@@ -76,6 +88,17 @@ func contains(s, sub string) bool {
 // serveConn 在一条连接上同时处理 TCP 流与 UDP 数据报。
 func (n *node) serveConn(conn *quicgo.Conn, user string) {
 	defer func() { _ = conn.CloseWithError(0, "") }()
+	start := time.Now()
+	// 连接结束时记时长：这是「客户端是否稳定」最直接的指标。
+	// 频繁的秒级断开通常意味着 IM 层握手失败，而不是空闲回收。
+	defer func() {
+		log.WithFields(log.Fields{
+			"tag":     n.tag,
+			"user":    user,
+			"peer":    conn.RemoteAddr().String(),
+			"elapsed": time.Since(start).Round(time.Second).String(),
+		}).Info("flowtls: 连接结束")
+	}()
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -141,6 +164,19 @@ func (n *node) handleStream(conn *quicgo.Conn, stream *quicgo.Stream, user strin
 		return
 	}
 	defer dst.Close()
+
+	// 目标地址用 **Info**：与同一台机器上 hysteria2 节点的
+	// `inbound connection to <target>` 完全对齐（vb 的 sing core 由
+	// sing-box 自己打这行，级别就是 Info）。
+	//
+	// 用 Info 而不是 Debug 的理由：用户排查「某个站点打不开」时，
+	// 最先要确认的就是「目标地址有没有解析对、有没有真的去连」。
+	// 放在 Debug 里意味着排查第一步就得改配置重启，而重启本身会让
+	// 现场消失（连接是断的，重启后重新握手，问题可能不再复现）。
+	log.WithFields(log.Fields{
+		"tag":  n.tag,
+		"user": user,
+	}).Info("inbound connection to ", target)
 
 	if bucket, _ := n.checkLimit(user, ip, true); bucket != nil {
 		dst = rate.NewConnRateLimiter(dst, bucket)
@@ -245,7 +281,6 @@ func (n *node) serveDatagrams(conn *quicgo.Conn, user string) {
 		if _, reject := n.checkLimit(user, peerIP(conn), false); reject {
 			continue
 		}
-
 		mu.Lock()
 		sess, exists := sessions[id]
 		if !exists {
@@ -265,6 +300,15 @@ func (n *node) serveDatagrams(conn *quicgo.Conn, user string) {
 				mu.Unlock()
 				continue
 			}
+			// 新建 UDP 会话时记一行（Debug）：这是「UDP 到底通不通」的唯一线索。
+			// 只在建会话时打，同一会话的后续包不打 —— DNS 一次查询就是
+			// 一个会话，但游戏/QUIC 流量会复用同一个会话几千个包。
+			log.WithFields(log.Fields{
+				"tag":    n.tag,
+				"user":   user,
+				"target": raddr.String(),
+				"sid":    id,
+			}).Debug("flowtls: UDP 会话建立")
 			ctx, cancel := context.WithCancel(n.ctx)
 			sess = &udpSession{conn: c, cancel: cancel}
 			sessions[id] = sess
