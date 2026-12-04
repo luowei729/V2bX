@@ -1,0 +1,19 @@
+version: "3"
+services:
+  vb:
+    image: ghcr.io/luowei729/vb:latest
+    container_name: vb
+    volumes:
+      - ./config:/etc/vb/
+    restart: always
+    # host 网络是必须的：flowtls 直接收发整个网卡的原始报文，
+    # 且 nft 规则要写进 host netns 才会对内核生效。
+    # 桥接网络下 raw socket 只能看到容器自己那张 veth，隧道不通。
+    network_mode: host
+    # FlowTLS 的权限需求（少了任何一条，节点启动时就会报错退出）：
+    #   NET_RAW   —— AF_PACKET 收包 / IPPROTO_RAW 发包
+    #   NET_ADMIN —— nft -f 写 inet flowtls 表
+    # 二者都属于"最小必要"权限，不需要 privileged。
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
