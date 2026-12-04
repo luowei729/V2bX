@@ -7,11 +7,11 @@
 // 抽象是为「内核 listener」设计的（listen/bind 由内核完成），
 // 把 flowtls 塞进 core/sing 需要：
 //
-//   1. 把 V2bX 依赖的 sing-box 换成上游 1.14 —— 实测会让整个项目编译不过：
-//      上游 1.14 移除了所有 `Inbound.AddUsers`、`InboundManager.Remove`、
-//      `RealityOptions.Xver`，而 V2bX 的「用户热更新」整套设计都建立在
-//      wyx2685 fork 的补丁上；
-//   2. 或者给第三方 fork 再打一堆补丁 —— 维护成本落在别人仓库里。
+//  1. 把 V2bX 依赖的 sing-box 换成上游 1.14 —— 实测会让整个项目编译不过：
+//     上游 1.14 移除了所有 `Inbound.AddUsers`、`InboundManager.Remove`、
+//     `RealityOptions.Xver`，而 V2bX 的「用户热更新」整套设计都建立在
+//     wyx2685 fork 的补丁上；
+//  2. 或者给第三方 fork 再打一堆补丁 —— 维护成本落在别人仓库里。
 //
 // 独立 core 与 core/hy2 完全同构（那个也是绕过 sing-box 直接调 hysteria 库），
 // 代价只是自己实现「地址帧 → dial → 转发」，而那正是 FlowTLS 库暴露的能力。
@@ -41,8 +41,8 @@ var _ vCore.Core = (*Flowtls)(nil)
 
 // Flowtls 是 core.Core 的 FlowTLS 实现。
 type Flowtls struct {
-	mu     sync.RWMutex
-	nodes  map[string]*node
+	mu    sync.RWMutex
+	nodes map[string]*node
 }
 
 func init() {

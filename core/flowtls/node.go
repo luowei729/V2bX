@@ -10,8 +10,8 @@ import (
 	"github.com/InazumaV/V2bX/api/panel"
 	"github.com/InazumaV/V2bX/common/counter"
 	"github.com/InazumaV/V2bX/conf"
-	log "github.com/sirupsen/logrus"
 	vCore "github.com/InazumaV/V2bX/core"
+	log "github.com/sirupsen/logrus"
 
 	ft "github.com/luowei729/flowtls"
 	ftquic "github.com/luowei729/flowtls/quic"
@@ -21,6 +21,16 @@ import (
 type node struct {
 	tag    string
 	server *ftquic.Server
+
+	// masq 是同端口的真证书网站（抗主动端口探测）。
+	//
+	// 与 sing-box 适配层共用库里的同一份实现（flowtls/masquerade.go），
+	// 所以两边看到的响应头、状态码、超时完全一致——
+	// 关掉时不需要重启也能被探测到不同，所以不能只在一侧实现。
+	//
+	// 没有证书时保持 nil（只跑隧道），有证书且有站点就 Serve。
+	masq *ft.Masquerade
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -124,14 +134,57 @@ func (f *Flowtls) AddNode(tag string, info *panel.NodeInfo, config *conf.Options
 	n.wg.Add(1)
 	go n.acceptLoop()
 
+	// 同端口真证书网站：让「TCP 握手 + TLS 握手」看起来是普通 web 服务。
+	//
+	// 位置放在隧道就绪之后：伪装站失败**不应**导致节点起不来，
+	// 否则一个证书路径写错就把整台机器的代理打挂。
+	n.startMasquerade(listenIP, port, config.CertConfig)
+
 	log.WithFields(log.Fields{
-		"tag":       tag,
-		"listen":    srv.Addr(),
-		"send_mode": srv.SendMode(),
-		"up_mbps":   info.Flowtls.UpMbps,
-		"down_mbps": info.Flowtls.DownMbps,
+		"tag":        tag,
+		"listen":     srv.Addr(),
+		"send_mode":  srv.SendMode(),
+		"up_mbps":    info.Flowtls.UpMbps,
+		"down_mbps":  info.Flowtls.DownMbps,
+		"masquerade": n.masq != nil,
 	}).Info("flowtls 节点已启动")
 	return nil
+}
+
+// startMasquerade 在同一个端口起一个真证书 HTTPS 站点。
+//
+// 不做这件事的后果：主动探测方连上端口后看到「TCP 能连、TLS 不应答」，
+// 这是最直接的代理特征。伪包已被防火墙 DROP，剩下的连接落到这里，
+// 于是探测方看到的是一个正常的 nginx 首页。
+//
+// 默认页就是内置的 nginx 欢迎页（见 flowtls/web/index.html）：
+// 用自建页面反而会成为跨部署的公开指纹。
+//
+// 失败只记日志：证书缺失/端口被占用都是常见情况，
+// 节点继续只跑隧道，与没有伪装站时行为一致。
+func (n *node) startMasquerade(host string, port uint16, cert *conf.CertConfig) {
+	if cert == nil || cert.CertFile == "" || cert.KeyFile == "" {
+		log.WithField("tag", n.tag).
+			Warn("flowtls: 未配置 CertFile/KeyFile，跳过同端口伪装站（主动探测可直接识别）")
+		return
+	}
+
+	masq, err := ft.NewMasquerade(host, port, ft.MasqueradeConfig{
+		CertificatePath: cert.CertFile,
+		KeyPath:         cert.KeyFile,
+	}, &logrusLogger{tag: n.tag})
+	if err != nil {
+		log.WithField("tag", n.tag).
+			Warnf("flowtls: 伪装站启动失败（节点仍可用，但端口探测会暴露）: %v", err)
+		return
+	}
+
+	n.masq = masq
+	n.wg.Add(1)
+	go func() {
+		defer n.wg.Done()
+		masq.Serve()
+	}()
 }
 
 // DelNode 关闭节点并停止其所有会话。
@@ -150,6 +203,10 @@ func (f *Flowtls) DelNode(tag string) error {
 func (n *node) close() {
 	if n.cancel != nil {
 		n.cancel()
+	}
+	// 先关伪装站：它只是隧道的外壳，留着会占住端口让重建失败。
+	if n.masq != nil {
+		n.masq.Close()
 	}
 	if n.server != nil {
 		_ = n.server.Close()
