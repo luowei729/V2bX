@@ -82,6 +82,11 @@ jobs:
     name:  Deploy to MicroK8s
     needs: push
     runs-on: ubuntu-latest
+    # KUBE_CONFIG 指向的集群（103.244.89.78:16443）已下线，这一步必然失败。
+    # 但"镜像没构建出来"和"部署目标不可达"是两件事：不加这个开关时，
+    # 每次构建都会被标红，真正的编译失败就淹没在噪音里。
+    # 恢复集群后删掉这一行即可。
+    continue-on-error: true
 
     steps:
     - name: Setup kubeconfig
