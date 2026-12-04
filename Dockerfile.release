@@ -1,0 +1,36 @@
+# Release 镜像：只负责打包**已编译好的**二进制。
+#
+# # 为什么不在这里编译
+#
+# CI 走 matrix 原生构建：amd64 在 ubuntu-latest、arm64 在 ubuntu-24.04-arm 上
+# **各自原生编译**。相比单 job 多架构 + QEMU 模拟，arm64 的编译时间从
+# 分钟级降到秒级（QEMU 下 Go 编译器要跑十几分钟，原生只要 1~2 分钟）。
+#
+# 编译放到 runner 上还有一个关键收益：Go 的 build cache（~/.cache/go-build）
+# 可以通过 actions/cache 跨提交持久化。放在 Docker 里的话，每次都是全新的
+# builder 容器，源码改一个文件就要重编全部依赖包。
+#
+# 本地想一键构建请用仓库根目录的 `Dockerfile`（多阶段自编译）。
+ARG BASE_IMAGE=alpine
+FROM ${BASE_IMAGE}
+
+# **nftables / iproute2 是 FlowTLS 的运行时硬依赖**：
+# flowtls 用 raw socket 自己收发伪 TCP，但必须用 nft 规则把同端口的伪造包
+# 从内核手里"抢"下来（否则内核会回 SYN-ACK/RST，隧道完全不通）。
+# 而 nft 是 exec 调用的外部命令，不会静态链接进二进制 —— 缺了它启动时报
+# "服务端缺少可用的防火墙后端"，节点直接起不来。
+#
+# 容器还需要 NET_RAW + NET_ADMIN（见 docker-compose.example.yml）：
+#   NET_RAW   —— AF_PACKET 收包 / IPPROTO_RAW 发包
+#   NET_ADMIN —— 往 host netns 写 nft 表
+RUN apk --update --no-cache add tzdata ca-certificates nftables iproute2 \
+    && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+
+RUN mkdir -p /etc/vb/
+
+# BIN 由 CI 传入，指向该架构原生产出的二进制。
+ARG BIN=V2bX
+COPY ${BIN} /usr/local/bin/vb
+RUN chmod +x /usr/local/bin/vb
+
+ENTRYPOINT [ "vb", "server", "--config", "/etc/vb/config.json"]

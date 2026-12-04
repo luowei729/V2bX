@@ -1,104 +1,222 @@
 name: Build & Deploy to MicroK8s
 
+# 构建策略：**原生架构 matrix 并行**，不再用 QEMU 模拟。
+#
+#   amd64 → ubuntu-latest      （x86_64 原生）
+#   arm64 → ubuntu-24.04-arm   （aarch64 原生，GitHub 免费 runner）
+#
+# 为什么换：原来单 job `platforms: linux/amd64,linux/arm64` 里，arm64 那一半
+# 要在 x86 机器上通过 QEMU 模拟整套 Go 工具链，实测光编译就要十几分钟，
+# 且 QEMU 下的 Go 编译器偶发 OOM / 非法指令。原生编译只要 1~2 分钟。
+#
+# 为什么编译挪到 runner 上而不是留在 Dockerfile 里：
+#   Go 的增量编译依赖 ~/.cache/go-build。留在 Docker 里的话每次都是全新的
+#   builder 容器，改一个 .go 文件就要重编全部依赖包（V2bX 有 1000+ 包）。
+#   挪到 runner 上就能用 actions/cache 跨提交复用，第二次之后基本只编改动。
+#
+#   镜像层缓存（type=gha）保留，但它只覆盖 apk 安装那几层，收益较小；
+#   真正省时间的是 Go build cache。
+
 on:
   push:
     branches: [ "dev_new" ]
   workflow_dispatch:
 
+env:
+  GO_VERSION: '1.25.5'
+  GOEXPERIMENT: jsonv2
+  # 与 Dockerfile 保持一致。flowtls_olddeps 用于适配 V2bX 依赖的旧版
+  # quic-go v0.55 / sing-quic v0.6（主仓是 v0.61 / v0.7，API 有差异）。
+  BUILD_TAGS: "sing xray hysteria2 flowtls flowtls_olddeps with_quic with_grpc with_utls with_wireguard with_acme with_gvisor"
+
 jobs:
 
-  #  1. 构建阶段
+  # ---- 1. 每个架构原生编译 + 推送单架构镜像（by digest）----
   build:
-    name:  Build Image
-    runs-on: ubuntu-latest
+    name: Build ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            goarch: amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            goarch: arm64
+    # ARM runner 只在 public 仓库免费；私有仓库请改成 ubuntu-latest
+    # 并接受 QEMU 的速度（或用自托管 runner）。
+    runs-on: ${{ matrix.runner }}
 
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-      with:
-        submodules: true
-        persist-credentials: false
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
 
-    - name: Set up QEMU
-      uses: docker/setup-qemu-action@v3
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          # 关掉 setup-go 自带的缓存，用 actions/cache 精确控制 key
+          # （它默认只缓存模块，不缓存 build cache，而后者才是大头）
+          cache: false
 
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v3
+      # Go 编译缓存 + 模块缓存。
+      #
+      # key 里必须带 goarch：两种架构的 build cache **不能共用**
+      # （目标文件格式不同，混用会让 Go 判定 cache 无效并全部重编，
+      #   反而比不缓存更慢）。
+      # restore-keys 做前缀回退：go.sum 变了也能捞回上一次的大部分缓存。
+      - name: Restore Go caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-${{ matrix.goarch }}-${{ hashFiles('go.sum', 'go.mod', 'flowtls_mod/flowtls/go.sum') }}
+          restore-keys: |
+            go-${{ matrix.goarch }}-
 
+      - name: Download modules
+        run: go mod download
 
-  #  2. 推送阶段
-  push:
-    name:  Build & Push Image
+      - name: Build binary
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -x
+          go build -v -trimpath \
+            -tags "$BUILD_TAGS" \
+            -o v2bx-linux-${{ matrix.goarch }} .
+          ls -lh v2bx-linux-${{ matrix.goarch }}
+          file v2bx-linux-${{ matrix.goarch }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # 只打包、不编译（Dockerfile.release 就一条 COPY）。
+      # push-by-digest：每个架构产出独立 digest，manifest 由 merge job 合成。
+      #
+      # 多个仓库要写成**重复的 name=**，不能用逗号分隔：
+      # BuildKit 的 output 字符串本身以逗号分隔 key=value，写成
+      # `name=a,b` 会把 b 当成一个无 key 的属性而报错。
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.release
+          platforms: linux/${{ matrix.goarch }}
+          build-args: |
+            BIN=v2bx-linux-${{ matrix.goarch }}
+          outputs: >-
+            type=image,name=ghcr.io/luowei729/vb,name=liukezhou/vb,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          echo "${{ steps.build.outputs.digest }}" > /tmp/digests/${{ matrix.arch }}
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # ---- 2. 把两个架构的 digest 合成多架构 manifest ----
+  merge:
+    name: Merge manifest
     needs: build
     runs-on: ubuntu-latest
 
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-      with:
-        submodules: true
-        persist-credentials: false
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
 
-    - name: Set up QEMU
-      uses: docker/setup-qemu-action@v3
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v3
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-    # 登录 GHCR
-    - name: Login to GHCR
-      uses: docker/login-action@v3
-      with:
-        registry: ghcr.io
-        username: ${{ github.repository_owner }}
-        password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-    # 登录 DockerHub
-    - name: Login to Docker Hub
-      uses: docker/login-action@v3
-      with:
-        username: ${{ secrets.DOCKERHUB_USERNAME }}
-        password: ${{ secrets.DOCKERHUB_TOKEN }}
+      # imagetools create 只改 manifest，不重新上传任何层 ——
+      # 两个架构的 blob 已经在 build job 里推好了。
+      - name: Create multi-arch manifest
+        run: |
+          set -e
+          cd /tmp/digests
+          SRC=""
+          for f in *; do
+            SRC="$SRC ghcr.io/luowei729/vb@sha256:$(cat "$f")"
+          done
+          echo "合并:$SRC"
+          docker buildx imagetools create \
+            -t ghcr.io/luowei729/vb:latest \
+            -t ghcr.io/luowei729/vb:${{ github.sha }} \
+            -t liukezhou/vb:latest \
+            -t liukezhou/vb:${{ github.sha }} \
+            $SRC
 
-    # 构建 + 推送
-    - name: Build and push multi-platform image
-      uses: docker/build-push-action@v5
-      with:
-        context: .
-        file: Dockerfile
-        platforms: linux/amd64,linux/arm64
-        push: true
-        tags: |
-          ghcr.io/luowei729/vb:latest
-          ghcr.io/luowei729/vb:${{ github.sha }}
-          liukezhou/vb:latest
-          liukezhou/vb:${{ github.sha }}
-        cache-from: type=registry,ref=ghcr.io/luowei729/vb:cache
-        cache-to: type=registry,ref=ghcr.io/luowei729/vb:cache,mode=max
+      - name: Inspect manifest
+        run: docker buildx imagetools inspect ghcr.io/luowei729/vb:latest
 
-
-  #  3. 部署阶段
+  # ---- 3. 部署阶段 ----
   deploy:
-    name:  Deploy to MicroK8s
-    needs: push
+    name: Deploy to MicroK8s
+    needs: merge
     runs-on: ubuntu-latest
     # KUBE_CONFIG 指向的集群（103.244.89.78:16443）已下线，这一步必然失败。
-    # 但"镜像没构建出来"和"部署目标不可达"是两件事：不加这个开关时，
+    # 但「镜像没构建出来」和「部署目标不可达」是两件事：不加这个开关时，
     # 每次构建都会被标红，真正的编译失败就淹没在噪音里。
     # 恢复集群后删掉这一行即可。
     continue-on-error: true
 
     steps:
-    - name: Setup kubeconfig
-      run: |
-        mkdir -p ~/.kube
-        cat <<EOF > ~/.kube/config
-        ${{ secrets.KUBE_CONFIG }}
-        EOF
+      - name: Setup kubeconfig
+        run: |
+          mkdir -p ~/.kube
+          cat <<EOF > ~/.kube/config
+          ${{ secrets.KUBE_CONFIG }}
+          EOF
 
-    - name: Deploy to MicroK8s
-      run: |
-        kubectl set image daemonset/vb \
-        vb=ghcr.io/luowei729/vb:${{ github.sha }}
+      - name: Deploy to MicroK8s
+        run: |
+          kubectl set image daemonset/vb \
+          vb=ghcr.io/luowei729/vb:${{ github.sha }}
 
-        kubectl rollout status daemonset/vb
+          kubectl rollout status daemonset/vb
