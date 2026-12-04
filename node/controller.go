@@ -13,14 +13,21 @@ import (
 )
 
 type Controller struct {
-	server                    vCore.Core
-	apiClient                 *panel.Client
-	tag                       string
-	limiter                   *limiter.Limiter
-	traffic                   map[string]int64
-	userList                  []panel.UserInfo
-	aliveMap                  map[int]int
-	info                      *panel.NodeInfo
+	server    vCore.Core
+	apiClient *panel.Client
+	tag       string
+	limiter   *limiter.Limiter
+	traffic   map[string]int64
+	userList  []panel.UserInfo
+	aliveMap  map[int]int
+	info      *panel.NodeInfo
+	// retryInfo 是「已从面板拿到、但 AddNode 失败」的节点配置。
+	//
+	// 为什么需要它：apiClient.GetNodeInfo() 靠 ETag + body hash 判断变化，
+	// 同一份配置只会返回一次非 nil。AddNode 失败后那次非 nil 已经被消费，
+	// 下一轮可能直接拿到 nil（配置没再改）—— 不回存就永远不重试，
+	// 用户看到的是「改了个配置，节点没了，只有重启才好」。
+	retryInfo                 *panel.NodeInfo
 	nodeInfoMonitorPeriodic   *task.Task
 	userReportPeriodic        *task.Task
 	renewCertPeriodic         *task.Task

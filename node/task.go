@@ -77,6 +77,16 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		}).Error("Get alive list failed")
 		return nil
 	}
+	// **优先重试上次失败的配置**。
+	//
+	// newN 只在面板配置变化时非 nil（见 api/panel/node.go 的 ETag / body
+	// hash 判断），而重载是「先删旧再建新」：AddNode 失败时旧节点已经
+	// 没了，配置却已经被消费掉。不把那份配置存下来重试，这个节点就
+	// 永久消失，而面板里看到的配置完全正常。
+	if newN == nil && c.retryInfo != nil {
+		newN = c.retryInfo
+		log.WithField("tag", c.tag).Info("Retry adding node")
+	}
 	if newN != nil {
 		c.info = newN
 		// nodeInfo changed
@@ -88,10 +98,18 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		log.WithField("tag", c.tag).Info("Node changed, reload")
 		err = c.server.DelNode(c.tag)
 		if err != nil {
+			// **只用 Error，不能用 Panic**：
+			//
+			// Panic 会让整个进程退出。一次节点重载失败不该拖垮同一台
+			// 机器上的其它节点（真实事故：热重载失败导致 4 个 hysteria
+			// 节点全停）。这里失败就保留旧节点继续跑，下一轮监控再试。
 			log.WithFields(log.Fields{
 				"tag": c.tag,
 				"err": err,
-			}).Panic("Delete node failed")
+			}).Error("Delete node failed")
+			// 同样回存供下轮重试：这次 newN 已经被消费（ETag 已更新），
+			// 不存就永远不会再试。
+			c.retryInfo = newN
 			return nil
 		}
 
@@ -132,12 +150,24 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		// add new node
 		err = c.server.AddNode(c.tag, newN, c.Options)
 		if err != nil {
+			// 同上：AddNode 失败只影响这个节点。
+			//
+			// 这里原本是 .Panic()，实际踩到过一次：在面板里改节点端口后
+			// selector 对 nil 的 RawOptions 调 json.Unmarshal 报
+			// "unexpected end of JSON input"，于是**整个 vb 进程退出重启**，
+			// 所有协议的所有节点一起断（日志里只有一行 panic，看不出影响面）。
 			log.WithFields(log.Fields{
 				"tag": c.tag,
 				"err": err,
-			}).Panic("Add node failed")
+			}).Error("Add node failed")
+			// **存下这次配置供下轮重试**：newN 已被 ETag 判断消费掉，
+			// 不回存就再也不会重试（见函数开头 retryInfo 的注释）。
+			// 重试节流就是监控周期本身（PullInterval），不会打爆面板。
+			c.retryInfo = newN
 			return nil
 		}
+		// 成功：清掉重试标记（若有）
+		c.retryInfo = nil
 		_, err = c.server.AddUsers(&vCore.AddUsersParams{
 			Tag:      c.tag,
 			Users:    c.userList,

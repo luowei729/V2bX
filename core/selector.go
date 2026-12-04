@@ -90,12 +90,25 @@ func (s *Selector) AddNode(tag string, info *panel.NodeInfo, option *conf.Option
 		return errors.New("the node type is not support")
 	}
 	if len(option.Core) == 0 {
-		option.Core = core.Type()
-		err := option.UnmarshalJSON(option.RawOptions)
-		if err != nil {
-			return fmt.Errorf("unmarshal option error: %s", err)
+		// **RawOptions 只能解一次，必须先判空**。
+		//
+		// 下面这行会把 RawOptions 置 nil，而节点配置变更时上层的
+		// nodeInfoMonitor 会拿着**同一个 *Options** 再调一次 AddNode
+		// （见 node/task.go 的 DelNode → AddNode 流程）。
+		// 第二次进来 RawOptions 已是 nil，对 nil 调 json.Unmarshal 会
+		// 报 "unexpected end of JSON input"，而上层用 .Panic() 记录 ——
+		// 结果是「在面板里改一下节点端口，vb 进程直接退出重启」。
+		if len(option.RawOptions) > 0 {
+			err := option.UnmarshalJSON(option.RawOptions)
+			if err != nil {
+				return fmt.Errorf("unmarshal option error: %s", err)
+			}
+			option.RawOptions = nil
 		}
-		option.RawOptions = nil
+		// **卸载解析之后再写 Core**：Options.UnmarshalJSON 的 default 分支
+		// （flowtls 这类「由 core 自己解析」的协议走这里）会把 Core 清空，
+		// 先写会被它冲掉，于是 core.AddNode 收到一个 Core 为空串的配置。
+		option.Core = core.Type()
 	}
 	err := core.AddNode(tag, info, option)
 	if err != nil {
