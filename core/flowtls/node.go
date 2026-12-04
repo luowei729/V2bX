@@ -51,6 +51,133 @@ type node struct {
 	// GetUserTrafficSlice 里读 —— 与 core/sing 的 UserMap 同一取舍。
 	mu     sync.RWMutex
 	uidMap map[string]int
+
+	// stats 控制 QUIC 路径统计日志的节流（见 statsThrottle）。
+	stats statsThrottle
+}
+
+// statsThrottle 决定一条路径统计要不要打日志。
+//
+// # 为什么需要
+//
+// OnStats 是「每 2 秒 × 每个连接」一次回调。原样全打的话，
+// debug 常开时它是最大的日志来源：实测 242 字节/行 × 30 行/分
+// ≈ 7 KB/分/连接，即 **10 MB/天/连接**。10 个客户端常连就是 100 MB/天，
+// 50 MB×3 的轮转一天就转完，排查时「刚才的日志」早就被冲掉了。
+//
+// 而空闲时那些行几乎完全相同（inflight=0、lost 不动、cwnd 只差几十字节），
+// 没有任何信息量 —— 真正的信息在**变化**里。
+//
+// # 什么时候打
+//
+//   - 首次（建立基线）
+//   - srtt 变化 > 25% 或 > 30ms（链路质量变了）
+//   - 出现新的丢包（loss_pct 从 0 变非 0，或 lost 增量 > 0）
+//   - win_cap 变化（Brutal 协商值变了，说明对端带宽配置改了）
+//   - 连接数变化（有人连上或断开）
+//   - 距上次打印 ≥ 60 秒（心跳：保证长期稳定也有记录，不然排查时
+//     会以为「统计停了」）
+//
+// 效果：稳定的空闲连接从 30 行/分降到 1 行/分，**量级降一个数量级**；
+// 而链路上真正出问题时（RTT 跳升、开始丢包）仍然会立即打出来。
+type statsThrottle struct {
+	mu   sync.Mutex
+	last map[string]*statsSnapshot
+}
+
+// statsSnapshot 是上一次打日志时的关键字段。
+type statsSnapshot struct {
+	srtt   time.Duration
+	winCap uint64
+	lost   uint64
+	conns  int
+	at     time.Time
+}
+
+const (
+	// statsHeartbeat 是最长静默时间：再稳定也要打一行，
+	// 否则日志里看不到「统计还活着」。
+	statsHeartbeat = 60 * time.Second
+	// statsRTTDelta / statsRTTPct 是 RTT 变化的判定阈值，两者满足其一即打。
+	statsRTTDelta = 30 * time.Millisecond
+	statsRTTPct   = 25
+	// statsMaxPeers 是节流表的容量上限，超出时清掉最旧的条目。
+	// 不设上限的话，长期运行 + 大量短连接会让这张表无限增长。
+	statsMaxPeers = 256
+)
+
+// shouldLog 返回 true 表示这条统计值得打一行日志。
+func (t *statsThrottle) shouldLog(s ftquic.PathStats) bool {
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.last == nil {
+		t.last = make(map[string]*statsSnapshot)
+	}
+
+	prev, seen := t.last[s.Remote]
+	if !seen {
+		// 新连接：先建立基线
+		t.last[s.Remote] = &statsSnapshot{
+			srtt: s.SmoothedRTT, winCap: s.WinCap, lost: s.LostPackets,
+			conns: s.Conns, at: now,
+		}
+		t.evictLocked(now)
+		return true
+	}
+
+	if !shouldReportStats(prev, s, now) {
+		return false
+	}
+
+	prev.srtt = s.SmoothedRTT
+	prev.winCap = s.WinCap
+	prev.lost = s.LostPackets
+	prev.conns = s.Conns
+	prev.at = now
+	return true
+}
+
+// shouldReportStats 是纯判定函数（单独提出来便于单测）。
+func shouldReportStats(prev *statsSnapshot, s ftquic.PathStats, now time.Time) bool {
+	// 出现新的丢包：这是最需要立刻看到的
+	if s.LostPackets > prev.lost {
+		return true
+	}
+	// 协商带宽变化
+	if s.WinCap != prev.winCap {
+		return true
+	}
+	// 连接数变化
+	if s.Conns != prev.conns {
+		return true
+	}
+	// RTT 明显变化（绝对值或相对值任一超阈）
+	delta := s.SmoothedRTT - prev.srtt
+	if delta < 0 {
+		delta = -delta
+	}
+	if delta > statsRTTDelta {
+		return true
+	}
+	if prev.srtt > 0 && int(delta)*100 > int(prev.srtt)*statsRTTPct {
+		return true
+	}
+	// 心跳：再稳定也要留一行
+	return now.Sub(prev.at) >= statsHeartbeat
+}
+
+// evictLocked 在表超限时清掉过旧的条目（调用方必须持锁）。
+func (t *statsThrottle) evictLocked(now time.Time) {
+	if len(t.last) <= statsMaxPeers {
+		return
+	}
+	for k, v := range t.last {
+		if now.Sub(v.at) > statsHeartbeat {
+			delete(t.last, k)
+		}
+	}
 }
 
 func (n *node) uidOf(uuid string) int {
@@ -130,9 +257,14 @@ func (f *Flowtls) AddNode(tag string, info *panel.NodeInfo, config *conf.Options
 		// onStats）：同一个协议在两个宿主里日志长得不一样，运维就得
 		// 学两套，而这两处本来是同一次统计。
 		//
-		// 用 Debug 级：每 2 秒一行，常开会让日志被它刷满。
-		// 排查时把 Log.Level 调到 debug 即可。
+		// 用 Debug 级，并且**带节流**（见 statsThrottle）：
+		// OnStats 是「每 2 秒 × 每个连接」一行，常开时是最大日志源。
+		// 实测 242 字节/行 × 30 行/分 ≈ 10 MB/天/连接，而空闲时那行
+		// 几乎不变（inflight=0、lost 不动、cwnd 只差几十字节）。
 		OnStats: func(s ftquic.PathStats) {
+			if !n.stats.shouldLog(s) {
+				return
+			}
 			log.WithField("tag", tag).Debugf(
 				"flowtls: QUIC 路径统计 peer=%s rtt=%v srtt=%v cwnd=%d inflight=%d "+
 					"sent=%d lost=%d loss_pct=%d win_cap=%d conns=%d",
