@@ -101,6 +101,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: true
+          persist-credentials: false
       - name: Show workflow information
         id: get_filename
         run: |
