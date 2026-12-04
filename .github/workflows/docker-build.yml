@@ -9,6 +9,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
+      with:
+        submodules: recursive
 
     # 设置 QEMU 模拟器
     - name: Set up QEMU

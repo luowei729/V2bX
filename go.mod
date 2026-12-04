@@ -339,7 +339,7 @@ replace github.com/sagernet/sing-box v1.13.0 => github.com/wyx2685/sing-box_mod 
 
 replace github.com/xtls/xray-core v1.251202.0 => github.com/wyx2685/xray-core v0.0.0-20251202200223-63db1dc9e9e2
 
-replace github.com/luowei729/flowtls => ../FlowTLS/flowtls
+replace github.com/luowei729/flowtls => ./flowtls_mod/flowtls
 
 replace github.com/sagernet/quic-go => github.com/sagernet/quic-go v0.55.0-sing-box-mod.2
 replace github.com/sagernet/sing => github.com/sagernet/sing v0.8.0-beta.6
