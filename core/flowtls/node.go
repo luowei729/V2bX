@@ -127,10 +127,8 @@ func (f *Flowtls) AddNode(tag string, info *panel.NodeInfo, config *conf.Options
 	}
 	n.server = srv
 
-	f.mu.Lock()
-	f.nodes[tag] = n
-	f.mu.Unlock()
-
+	// 隧道先跑起来（acceptLoop 不依赖下面的节点注册，尽早启动能减少
+	// 「客户端已能握手、服务端还没在收」的窗口）。
 	n.wg.Add(1)
 	go n.acceptLoop()
 
@@ -139,6 +137,18 @@ func (f *Flowtls) AddNode(tag string, info *panel.NodeInfo, config *conf.Options
 	// 位置放在隧道就绪之后：伪装站失败**不应**导致节点起不来，
 	// 否则一个证书路径写错就把整台机器的代理打挂。
 	n.startMasquerade(listenIP, port, config.CertConfig)
+
+	// **注册必须放在伪装站启动之后**。
+	//
+	// DelNode 是「先从 map 取出、再 close()」：如果把注册提前，面板在
+	// 两者之间删节点就会读到 n（此时 n.masq 还是 nil）、close 返回、然后
+	// 本协程继续 startMasquerade 起一个**没人持有**的监听 —— 端口泄漏，
+	// 且重建同名节点时 bind 失败，日志只说「伪装站启动失败」。
+	// 借 f.mu 建立 happens-before：注册写在锁内，读取也在锁内，
+	// 于是 DelNode 看到的 n.masq 一定是最终值（无数据竞争）。
+	f.mu.Lock()
+	f.nodes[tag] = n
+	f.mu.Unlock()
 
 	log.WithFields(log.Fields{
 		"tag":        tag,
