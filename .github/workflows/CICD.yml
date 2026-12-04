@@ -111,13 +111,17 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # 只打包、不编译（Dockerfile.release 就一条 COPY）。
-      # push-by-digest：每个架构产出独立 digest，manifest 由 merge job 合成。
+      # 每个架构推到**自己的临时 tag**（`<sha>-amd64` / `<sha>-arm64`）。
       #
-      # 多个仓库要写成**重复的 name=**，不能用逗号分隔：
-      # BuildKit 的 output 字符串本身以逗号分隔 key=value，写成
-      # `name=a,b` 会把 b 当成一个无 key 的属性而报错。
-      - name: Build and push by digest
+      # 为什么不用 push-by-digest：实测多个 `name=` 与 `push-by-digest=true`
+      # 组合时，BuildKit 只对其中一个 registry 落地 manifest（日志里只出现
+      # `pushing manifest for docker.io/...`），另一个 registry 上按 digest
+      # 查会 404，merge 阶段就报 not found。
+      #
+      # 用临时 tag 没有这个问题，且层只上传一次（merge 时 imagetools
+      # 只改 manifest，不重传 blob）。副作用是留下两个 tag —— 对使用者反而
+      # 有用：想强制拉单架构可以直接指定 `<sha>-amd64`。
+      - name: Build and push ${{ matrix.arch }}
         id: build
         uses: docker/build-push-action@v6
         with:
@@ -126,38 +130,27 @@ jobs:
           platforms: linux/${{ matrix.goarch }}
           build-args: |
             BIN=v2bx-linux-${{ matrix.goarch }}
-          outputs: >-
-            type=image,name=ghcr.io/luowei729/vb,name=liukezhou/vb,push-by-digest=true,name-canonical=true,push=true
+          push: true
+          tags: |
+            ghcr.io/luowei729/vb:${{ github.sha }}-${{ matrix.arch }}
+            liukezhou/vb:${{ github.sha }}-${{ matrix.arch }}
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: type=gha,scope=${{ matrix.arch }},mode=max
 
       - name: Export digest
         run: |
-          mkdir -p /tmp/digests
-          echo "${{ steps.build.outputs.digest }}" > /tmp/digests/${{ matrix.arch }}
+          echo "${{ steps.build.outputs.digest }}"
 
-      - name: Upload digest
-        uses: actions/upload-artifact@v4
-        with:
-          name: digest-${{ matrix.arch }}
-          path: /tmp/digests/*
-          if-no-files-found: error
-          retention-days: 1
-
-  # ---- 2. 把两个架构的 digest 合成多架构 manifest ----
+  # ---- 2. 把两个架构的单架构镜像合成多架构 manifest ----
+  #
+  # imagetools create 只写 manifest，不重新上传任何层 ——
+  # 两个架构的 blob 在 build job 里已经推好了。
   merge:
     name: Merge manifest
     needs: build
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download digests
-        uses: actions/download-artifact@v4
-        with:
-          path: /tmp/digests
-          pattern: digest-*
-          merge-multiple: true
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -174,30 +167,25 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # imagetools create 只改 manifest，不重新上传任何层 ——
-      # 两个架构的 blob 已经在 build job 里推好了。
-      #
-      # digest 文件里**已经带 sha256: 前缀**（build-push-action 的
-      # steps.build.outputs.digest 就是完整 digest），这里不能再拼一次，
-      # 否则会得到 `@sha256:sha256:...`，imagetools 报 invalid reference format。
       - name: Create multi-arch manifest
         run: |
           set -e
-          cd /tmp/digests
-          SRC=""
-          for f in *; do
-            SRC="$SRC ghcr.io/luowei729/vb@$(cat "$f")"
+          SHA="${{ github.sha }}"
+          for REPO in ghcr.io/luowei729/vb liukezhou/vb; do
+            echo "== $REPO =="
+            docker buildx imagetools create \
+              -t "$REPO:latest" \
+              -t "$REPO:$SHA" \
+              "$REPO:$SHA-amd64" \
+              "$REPO:$SHA-arm64"
           done
-          echo "合并:$SRC"
-          docker buildx imagetools create \
-            -t ghcr.io/luowei729/vb:latest \
-            -t ghcr.io/luowei729/vb:${{ github.sha }} \
-            -t liukezhou/vb:latest \
-            -t liukezhou/vb:${{ github.sha }} \
-            $SRC
 
-      - name: Inspect manifest
-        run: docker buildx imagetools inspect ghcr.io/luowei729/vb:latest
+      - name: Verify manifest
+        run: |
+          docker buildx imagetools inspect "ghcr.io/luowei729/vb:${{ github.sha }}"
+          echo "--- 平台列表 ---"
+          docker buildx imagetools inspect "ghcr.io/luowei729/vb:${{ github.sha }}" \
+            --format '{{range .Manifest.Manifests}}{{.Platform.OS}}/{{.Platform.Architecture}}{{println}}{{end}}'
 
   # ---- 3. 部署阶段 ----
   deploy:
