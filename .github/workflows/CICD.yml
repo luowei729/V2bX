@@ -176,13 +176,17 @@ jobs:
 
       # imagetools create 只改 manifest，不重新上传任何层 ——
       # 两个架构的 blob 已经在 build job 里推好了。
+      #
+      # digest 文件里**已经带 sha256: 前缀**（build-push-action 的
+      # steps.build.outputs.digest 就是完整 digest），这里不能再拼一次，
+      # 否则会得到 `@sha256:sha256:...`，imagetools 报 invalid reference format。
       - name: Create multi-arch manifest
         run: |
           set -e
           cd /tmp/digests
           SRC=""
           for f in *; do
-            SRC="$SRC ghcr.io/luowei729/vb@sha256:$(cat "$f")"
+            SRC="$SRC ghcr.io/luowei729/vb@$(cat "$f")"
           done
           echo "合并:$SRC"
           docker buildx imagetools create \
