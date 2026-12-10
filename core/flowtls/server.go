@@ -182,13 +182,63 @@ func (n *node) handleStream(conn *quicgo.Conn, stream *quicgo.Stream, user strin
 		dst = rate.NewConnRateLimiter(dst, bucket)
 	}
 
+	n.proxyStream(stream, dst, user)
+}
+
+// flowStream 是 proxyStream / pipeStream 需要的最小流接口。
+//
+// 抽成接口而不是直接用 *quicgo.Stream：后者是具体类型，单测无法构造，
+// 于是「节点关闭能不能打断转发」这件事就永远测不到——而这正是
+// 2026-12-10 那次「面板改配置后节点消失」事故的关键路径。
+// *quicgo.Stream 满足这个接口，调用方无需改动。
+type flowStream interface {
+	io.Reader
+	io.Writer
+	Close() error
+	CancelRead(quicgo.StreamErrorCode)
+}
+
+// watchDstOnNodeClose 把目标连接的生命周期挂到节点 ctx 上。
+//
+// 返回的 stop 必须在调用方返回前执行（defer），否则协程会泄漏。
+//
+// 为什么必须有它：单靠关 QUIC 流打断不了下行拷贝。
+//   - 「上行」协程 io.Copy(dst, stream) 会因流关闭而返回，
+//     但它随后调的是 dst.CloseWrite()——只关**写**方向；
+//   - 「下行」协程 io.Copy(stream, dst) 阻塞在 dst.Read() 上，
+//     而 CloseWrite 不影响读。目标若是 keep-alive 长连接
+//     （Google / Cloudflare 的 443），它既不再发数据也不会关，
+//     这次读就永远不返回。
+//
+// 后果链（2026-12-10 真机事故）：handleStream 不返回 →
+// node.close() 里的 wg.Wait() 永久阻塞 → DelNode 不返回 →
+// AddNode 不执行 → 面板改一次带宽，节点就从这台机器上彻底消失
+// （端口不再监听，而进程、日志都看起来正常，全站断线 14 分钟）。
+func watchDstOnNodeClose(ctx context.Context, dst io.Closer) (stop func()) {
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = dst.Close()
+		case <-done:
+		}
+	}()
+	return func() { close(done) }
+}
+
+// proxyStream 转发一条流，并把目标连接的生命周期绑到节点上。
+//
+// 单测直接调用它（见 node_test.go 的 TestProxyStreamUnblocksOnNodeClose）。
+func (n *node) proxyStream(stream flowStream, dst net.Conn, user string) {
+	stop := watchDstOnNodeClose(n.ctx, dst)
+	defer stop()
 	n.pipeStream(stream, dst, user)
 }
 
 // pipeStream 做双向拷贝并统计流量。
 //
 // 上下行都要算：面板按 u+d 计费，漏掉任何一个方向都会少算一半。
-func (n *node) pipeStream(stream *quicgo.Stream, dst net.Conn, user string) {
+func (n *node) pipeStream(stream flowStream, dst net.Conn, user string) {
 	storage := n.counter.GetCounter(user)
 	var wg sync.WaitGroup
 	wg.Add(2)

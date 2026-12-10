@@ -17,6 +17,16 @@ import (
 	ftquic "github.com/luowei729/flowtls/quic"
 )
 
+// nodeCloseTimeout 是 close() 等待所有协程退出的上限。
+//
+// 取值依据：正常关闭时 acceptLoop 与各连接协程都是「ctx 取消 → 立刻返回」，
+// 实测在毫秒级完成；唯一需要等的是 udpReturn 的读超时（默认 120 秒，
+// 但它的 socket 也会被 Close，所以同样立刻返回）。
+// 给 10 秒足够覆盖任何正常情况，同时不会让面板的一次配置变更卡住太久。
+//
+// 声明成变量而不是常量：单测要把它调小，否则一条用例要跑 10 秒。
+var nodeCloseTimeout = 10 * time.Second
+
 // node 是一个 FlowTLS 节点（= 一个监听端口 + 一组凭据）。
 type node struct {
 	tag    string
@@ -245,7 +255,26 @@ func (n *node) close() {
 	if n.server != nil {
 		_ = n.server.Close()
 	}
-	n.wg.Wait()
+	// **不能无限等**：只要有一个协程卡住，DelNode 就永不返回，
+	// 调用方（node/task.go 的重载分支）就走不到 AddNode，
+	// 节点从此不在这台机器上存在（端口不再监听），而进程看起来完全正常。
+	// 2026-12-10 真机事故就是这么发生的：面板把带宽从 200 改成 150，
+	// 热重载卡死，全站断线 14 分钟。
+	//
+	// 真正的根因已在 handleStream 里修掉（把目标连接挂到 ctx 上），
+	// 这里再加一道上限：万一将来又出现新的阻塞点，也只是泄漏几个协程，
+	// 而不是让整个节点永久消失。
+	done := make(chan struct{})
+	go func() {
+		n.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(nodeCloseTimeout):
+		log.WithFields(log.Fields{"tag": n.tag}).
+			Warn("flowtls: 节点关闭超时，仍有协程未退出；继续重建节点以免节点消失")
+	}
 }
 
 // AddUsers 把面板用户加进 flowtls 凭据表。
