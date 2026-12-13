@@ -146,7 +146,9 @@ func (n *node) handleStream(conn *quicgo.Conn, stream *quicgo.Stream, user strin
 	}
 
 	ip := peerIP(conn)
-	if _, reject := n.checkLimit(user, ip, true); reject {
+	// 只检查一次并复用返回的限速 bucket：避免同一条流重复触发 checkLimit。
+	bucket, reject := n.checkLimit(user, ip, true)
+	if reject {
 		log.WithFields(log.Fields{"tag": n.tag, "user": user}).
 			Warn("flowtls: 用户超限，拒绝连接")
 		stream.CancelRead(0)
@@ -178,11 +180,18 @@ func (n *node) handleStream(conn *quicgo.Conn, stream *quicgo.Stream, user strin
 		"user": user,
 	}).Info("inbound connection to ", target)
 
-	if bucket, _ := n.checkLimit(user, ip, true); bucket != nil {
+	if bucket != nil {
 		dst = rate.NewConnRateLimiter(dst, bucket)
 	}
 
-	n.proxyStream(stream, dst, user)
+	// 同时监听节点上下文与单条 QUIC 连接上下文：
+	// 无论是面板重载关节点，还是单个客户端异常掉线，都能立刻打断阻塞在 dst.Read() 上的下行转发。
+	streamCtx, cancelStream := context.WithCancel(n.ctx)
+	defer cancelStream()
+	stopConnWatch := context.AfterFunc(conn.Context(), cancelStream)
+	defer stopConnWatch()
+
+	n.proxyStreamContext(streamCtx, stream, dst, user)
 }
 
 // flowStream 是 proxyStream / pipeStream 需要的最小流接口。
@@ -198,28 +207,30 @@ type flowStream interface {
 	CancelRead(quicgo.StreamErrorCode)
 }
 
-// watchDstOnNodeClose 把目标连接的生命周期挂到节点 ctx 上。
+// unblockStreamWrite 唤醒可能卡在 QUIC 流控窗口上的 Write。
+//
+// quic-go 的 Stream.Close() 不会唤醒阻塞中的 Write，必须通过设置已过期的
+// WriteDeadline 让它立刻返回，否则下行协程会在对端停读时长期滞留。
+func unblockStreamWrite(stream flowStream) {
+	if wd, ok := stream.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		_ = wd.SetWriteDeadline(time.Now())
+	}
+}
+
+// watchDstOnNodeClose 把目标连接与流写的生命周期挂到 ctx（节点或连接）上。
 //
 // 返回的 stop 必须在调用方返回前执行（defer），否则协程会泄漏。
-//
-// 为什么必须有它：单靠关 QUIC 流打断不了下行拷贝。
-//   - 「上行」协程 io.Copy(dst, stream) 会因流关闭而返回，
-//     但它随后调的是 dst.CloseWrite()——只关**写**方向；
-//   - 「下行」协程 io.Copy(stream, dst) 阻塞在 dst.Read() 上，
-//     而 CloseWrite 不影响读。目标若是 keep-alive 长连接
-//     （Google / Cloudflare 的 443），它既不再发数据也不会关，
-//     这次读就永远不返回。
-//
-// 后果链（2026-12-10 真机事故）：handleStream 不返回 →
-// node.close() 里的 wg.Wait() 永久阻塞 → DelNode 不返回 →
-// AddNode 不执行 → 面板改一次带宽，节点就从这台机器上彻底消失
-// （端口不再监听，而进程、日志都看起来正常，全站断线 14 分钟）。
-func watchDstOnNodeClose(ctx context.Context, dst io.Closer) (stop func()) {
+func watchDstOnNodeClose(ctx context.Context, dst io.Closer, stream flowStream) (stop func()) {
 	done := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
 			_ = dst.Close()
+			if stream != nil {
+				stream.CancelRead(0)
+				_ = stream.Close()
+				unblockStreamWrite(stream)
+			}
 		case <-done:
 		}
 	}()
@@ -230,7 +241,12 @@ func watchDstOnNodeClose(ctx context.Context, dst io.Closer) (stop func()) {
 //
 // 单测直接调用它（见 node_test.go 的 TestProxyStreamUnblocksOnNodeClose）。
 func (n *node) proxyStream(stream flowStream, dst net.Conn, user string) {
-	stop := watchDstOnNodeClose(n.ctx, dst)
+	n.proxyStreamContext(n.ctx, stream, dst, user)
+}
+
+// proxyStreamContext 转发一条流，并监听指定 ctx（节点关闭或单条 QUIC 连接断开）。
+func (n *node) proxyStreamContext(ctx context.Context, stream flowStream, dst net.Conn, user string) {
+	stop := watchDstOnNodeClose(ctx, dst, stream)
 	defer stop()
 	n.pipeStream(stream, dst, user)
 }
@@ -262,6 +278,7 @@ func (n *node) pipeStream(stream flowStream, dst net.Conn, user string) {
 		written, _ := io.Copy(stream, dst)
 		storage.DownCounter.Add(written)
 		_ = stream.Close()
+		unblockStreamWrite(stream)
 	}()
 	wg.Wait()
 }
@@ -315,6 +332,8 @@ func (n *node) serveDatagrams(conn *quicgo.Conn, user string) {
 		}
 	}()
 
+	storage := n.counter.GetCounter(user)
+
 	for {
 		data, err := conn.ReceiveDatagram(n.ctx)
 		if err != nil {
@@ -338,40 +357,60 @@ func (n *node) serveDatagrams(conn *quicgo.Conn, user string) {
 				mu.Unlock()
 				continue
 			}
+			// 先解锁再执行阻塞 DNS 解析与 UDP 拨号，避免慢 DNS 锁死整条连接的 UDP 回收与分发。
+			mu.Unlock()
 			raddr, rerr := net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(int(port))))
 			if rerr != nil {
-				mu.Unlock()
 				continue
 			}
 			// 用 DialUDP 而不是 ListenUDP：只有已连接的 socket 才能保证
 			// 「只收这个对端的包」，否则任意来源都能往会话里灌数据。
 			c, cerr := net.DialUDP("udp", nil, raddr)
 			if cerr != nil {
-				mu.Unlock()
 				continue
 			}
-			// 新建 UDP 会话时记一行（Debug）：这是「UDP 到底通不通」的唯一线索。
-			// 只在建会话时打，同一会话的后续包不打 —— DNS 一次查询就是
-			// 一个会话，但游戏/QUIC 流量会复用同一个会话几千个包。
-			log.WithFields(log.Fields{
-				"tag":    n.tag,
-				"user":   user,
-				"target": raddr.String(),
-				"sid":    id,
-			}).Debug("flowtls: UDP 会话建立")
-			ctx, cancel := context.WithCancel(n.ctx)
-			sess = &udpSession{conn: c, cancel: cancel}
-			sessions[id] = sess
-			n.wg.Add(1)
-			go n.udpReturn(ctx, conn, c, id, user, func() {
-				mu.Lock()
-				delete(sessions, id)
+
+			mu.Lock()
+			if existing, dup := sessions[id]; dup {
+				// 并发已建立同名会话：关闭多余 socket 并复用已有会话。
+				sess = existing
 				mu.Unlock()
-			})
+				_ = c.Close()
+			} else if len(sessions) >= udpMaxSessions {
+				mu.Unlock()
+				_ = c.Close()
+				continue
+			} else {
+				// 新建 UDP 会话时记一行（Debug）：这是「UDP 到底通不通」的唯一线索。
+				log.WithFields(log.Fields{
+					"tag":    n.tag,
+					"user":   user,
+					"target": raddr.String(),
+					"sid":    id,
+				}).Debug("flowtls: UDP 会话建立")
+				ctx, cancel := context.WithCancel(n.ctx)
+				created := &udpSession{conn: c, cancel: cancel}
+				sess = created
+				sessions[id] = created
+				n.wg.Add(1)
+				go n.udpReturn(ctx, conn, c, id, user, func() {
+					mu.Lock()
+					// 仅当表项仍是本会话时删除，避免旧会话延迟收尾误删同名新会话。
+					if sessions[id] == created {
+						delete(sessions, id)
+					}
+					mu.Unlock()
+				})
+				mu.Unlock()
+			}
+		} else {
+			mu.Unlock()
 		}
-		mu.Unlock()
-		if _, werr := sess.conn.Write(payload); werr != nil {
+		if wn, werr := sess.conn.Write(payload); werr != nil {
 			log.WithFields(log.Fields{"tag": n.tag}).Debug("flowtls: UDP 发送失败: ", werr)
+		} else if wn > 0 {
+			// 上行 UDP 流量计入用户上行统计，避免 UDP 上行漏计费。
+			storage.UpCounter.Add(int64(wn))
 		}
 	}
 }
@@ -382,6 +421,9 @@ func (n *node) serveDatagrams(conn *quicgo.Conn, user string) {
 func (n *node) udpReturn(ctx context.Context, conn *quicgo.Conn, c *net.UDPConn,
 	id uint32, user string, onDestroy func()) {
 	defer n.wg.Done()
+	// 必须关闭出站 UDP socket：原实现只在连接断开时由外层 defer 关，
+	// 正常 120s 空闲超时退出时从未调 c.Close()，会导致 fd 与临时端口永久泄漏。
+	defer c.Close()
 	defer onDestroy()
 	storage := n.counter.GetCounter(user)
 	buf := make([]byte, 65535)
@@ -399,6 +441,11 @@ func (n *node) udpReturn(ctx context.Context, conn *quicgo.Conn, c *net.UDPConn,
 		}
 		out = ft.EncodeServerDatagram(out, id, buf[:nn])
 		if err := conn.SendDatagram(out); err != nil {
+			// 单包超 MTU 按 UDP 语义丢弃并继续，不杀死健康的 UDP 会话。
+			var tooLarge *quicgo.DatagramTooLargeError
+			if errors.As(err, &tooLarge) {
+				continue
+			}
 			return
 		}
 		storage.DownCounter.Add(int64(nn))

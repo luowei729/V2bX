@@ -135,6 +135,83 @@ func TestProxyStreamUnblocksOnNodeClose(t *testing.T) {
 	}
 }
 
+// TestProxyStreamUnblocksOnConnClose 钉住单条 QUIC 连接异常断开也能打断阻塞中的 dst.Read()。
+func TestProxyStreamUnblocksOnConnClose(t *testing.T) {
+	nodeCtx, nodeCancel := context.WithCancel(context.Background())
+	defer nodeCancel()
+	connCtx, connCancel := context.WithCancel(nodeCtx)
+
+	n := &node{
+		tag:     "test",
+		ctx:     nodeCtx,
+		cancel:  nodeCancel,
+		counter: counter.NewTrafficCounter(),
+	}
+
+	fs := newFakeStream()
+	dst := newFakeIdleConn()
+
+	returned := make(chan struct{})
+	go func() {
+		n.proxyStreamContext(connCtx, fs, dst, "test-user")
+		close(returned)
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+	// 节点未关，仅单条客户端连接断开。
+	connCancel()
+
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("单条 QUIC 连接断开后 proxyStreamContext 未返回，目标长连接发生泄漏")
+	}
+}
+
+// TestUDPReturnClosesSocketOnIdleTimeout 钉住 udpReturn 空闲超时退出时必须关闭出站 UDPConn。
+func TestUDPReturnClosesSocketOnIdleTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n := &node{
+		tag:        "test",
+		ctx:        ctx,
+		cancel:     cancel,
+		counter:    counter.NewTrafficCounter(),
+		udpTimeout: 50 * time.Millisecond,
+	}
+
+	// 在回环地址上建一个不会回包的 UDP 连接，触发 50ms 空闲超时。
+	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+
+	outConn, err := net.DialUDP("udp", nil, sink.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	destroyed := make(chan struct{})
+	n.wg.Add(1)
+	go n.udpReturn(ctx, nil, outConn, 1, "test-user", func() {
+		close(destroyed)
+	})
+
+	select {
+	case <-destroyed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("udpReturn 未在空闲超时后退出")
+	}
+	n.wg.Wait()
+
+	// 验证 socket 确实已被 Close（原实现漏了 defer c.Close()，会导致永久 fd 泄漏）。
+	if _, err := outConn.Write([]byte("after-timeout")); err == nil {
+		_ = outConn.Close()
+		t.Fatal("udpReturn 超时退出后未关闭 UDPConn，存在 fd/端口泄漏")
+	}
+}
+
 // fakeStream 是一个「读阻塞、写丢弃」的假流。
 //
 // Read 只在 Close/CancelRead 之后返回，用来模拟「客户端这条流暂时没有数据」。
