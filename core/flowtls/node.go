@@ -2,6 +2,7 @@ package flowtls
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net/netip"
 	"sync"
@@ -114,6 +115,25 @@ func (f *Flowtls) AddNode(tag string, info *panel.NodeInfo, config *conf.Options
 		uidMap:     make(map[string]int),
 	}
 
+	// 内层 QUIC 证书：配置了 CertFile/KeyFile（通常与同端口伪装站共用同一张
+	// 真证书）时复用它，这样面板选「允许不安全=否」的客户端才能真正校验证书。
+	// 没有可用证书时留 nil，由库生成运行时自签证书（此时客户端只能选「是」）。
+	// 证书加载失败不阻断节点启动：保持与「伪装站失败不杀节点」一致。
+	var quicTLS *tls.Config
+	if config.CertConfig != nil &&
+		config.CertConfig.CertFile != "" && config.CertConfig.KeyFile != "" {
+		cert, cerr := tls.LoadX509KeyPair(config.CertConfig.CertFile, config.CertConfig.KeyFile)
+		if cerr != nil {
+			log.WithField("tag", tag).Warn("flowtls: 加载内层 QUIC 证书失败，回落自签名证书: ", cerr)
+		} else {
+			quicTLS = &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				NextProtos:   []string{ftquic.ALPN},
+				MinVersion:   tls.VersionTLS13,
+			}
+		}
+	}
+
 	srv, err := ftquic.NewServer(ftquic.ServerOptions{
 		FlowTLS: ft.ServerConfig{
 			Listen:    netip.AddrPortFrom(addr, port),
@@ -127,6 +147,7 @@ func (f *Flowtls) AddNode(tag string, info *panel.NodeInfo, config *conf.Options
 			// 传输层日志直接进 V2bX 的 logrus：受 Log.Level 控制。
 			Logger: &logrusLogger{tag: tag},
 		},
+		TLS: quicTLS,
 		// 与 hysteria2 同一对：up 限本端发送，down 回给客户端限它的发送。
 		SendBPS:    mbpsToBPS(info.Flowtls.UpMbps),
 		ReceiveBPS: mbpsToBPS(info.Flowtls.DownMbps),
