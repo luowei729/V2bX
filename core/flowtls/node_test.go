@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"github.com/InazumaV/V2bX/common/counter"
-	quicgo "github.com/sagernet/quic-go"
 )
 
 // TestCloseReturnsEvenIfGoroutineStuck 钉住「close() 不能无限等」。
@@ -236,8 +235,8 @@ func (f *fakeStream) Close() error {
 	return nil
 }
 
-// CancelRead 与 quic-go 的语义一致：只终止读方向。
-func (f *fakeStream) CancelRead(quicgo.StreamErrorCode) { _ = f.Close() }
+// CloseRead 与 StreamConn 的语义一致：只终止读方向。
+func (f *fakeStream) CloseRead() error { return f.Close() }
 
 // fakeIdleConn 是一个「不发数据、只在 Close 后让 Read 报错」的假连接。
 //

@@ -2,8 +2,6 @@ package flowtls
 
 import (
 	"context"
-	"encoding/binary"
-	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -17,7 +15,7 @@ import (
 	"github.com/juju/ratelimit"
 
 	ft "github.com/luowei729/flowtls"
-	quicgo "github.com/sagernet/quic-go"
+	fttsubasa "github.com/luowei729/flowtls/tsubasa"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -85,12 +83,10 @@ func contains(s, sub string) bool {
 	return false
 }
 
-// serveConn 在一条连接上同时处理 TCP 流与 UDP 数据报。
-func (n *node) serveConn(conn *quicgo.Conn, user string) {
-	defer func() { _ = conn.CloseWithError(0, "") }()
+// serveConn 在一条 tsubasa 连接上同时处理 TCP 流与 UDP 数据报。
+func (n *node) serveConn(conn *fttsubasa.Conn, user string) {
+	defer func() { _ = conn.Close() }()
 	start := time.Now()
-	// 连接结束时记时长：这是「客户端是否稳定」最直接的指标。
-	// 频繁的秒级断开通常意味着 IM 层握手失败，而不是空闲回收。
 	defer func() {
 		log.WithFields(log.Fields{
 			"tag":     n.tag,
@@ -113,7 +109,7 @@ func (n *node) serveConn(conn *quicgo.Conn, user string) {
 }
 
 // serveStreams 接受流并逐条转发。
-func (n *node) serveStreams(conn *quicgo.Conn, user string) {
+func (n *node) serveStreams(conn *fttsubasa.Conn, user string) {
 	for {
 		stream, err := conn.AcceptStream(n.ctx)
 		if err != nil {
@@ -127,20 +123,11 @@ func (n *node) serveStreams(conn *quicgo.Conn, user string) {
 	}
 }
 
-// handleStream 解析目标地址帧，然后拨号并双向转发。
-//
-// 流首帧是 `[len u16][ATYP][ADDR][PORT]`，**必须由本层读掉**：
-// 这与 vless/trojan 不同（那里目标地址在协议握手头里）。
-func (n *node) handleStream(conn *quicgo.Conn, stream *quicgo.Stream, user string) {
-	// 首帧正常只有几十字节，给 8 秒上限：连地址帧都读不出来，
-	// 说明对端不是本协议或链路已断。
-	_ = stream.SetReadDeadline(time.Now().Add(8 * time.Second))
-	host, port, err := readAddressFrame(stream)
-	_ = stream.SetReadDeadline(time.Time{})
-	if err != nil {
-		// **只关这条流，绝不关整条连接**：一条连接上有几十条并发流
-		// （浏览器并发请求），关连接会一起杀掉。
-		stream.CancelRead(0)
+// handleStream 直接从 tsubasa 流元数据读取目标地址，拨号并双向转发。
+// tsubasa 流在 Open(addr) 时已携带目标地址，无需再读首帧地址。
+func (n *node) handleStream(conn *fttsubasa.Conn, stream *fttsubasa.StreamConn, user string) {
+	target := stream.Addr()
+	if target == "" {
 		_ = stream.Close()
 		return
 	}
@@ -151,30 +138,19 @@ func (n *node) handleStream(conn *quicgo.Conn, stream *quicgo.Stream, user strin
 	if reject {
 		log.WithFields(log.Fields{"tag": n.tag, "user": user}).
 			Warn("flowtls: 用户超限，拒绝连接")
-		stream.CancelRead(0)
 		_ = stream.Close()
 		return
 	}
 
-	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
 	dst, err := net.DialTimeout("tcp", target, 10*time.Second)
 	if err != nil {
 		log.WithFields(log.Fields{"tag": n.tag, "target": target}).
 			Debug("flowtls: 拨号失败: ", err)
-		stream.CancelRead(0)
 		_ = stream.Close()
 		return
 	}
 	defer dst.Close()
 
-	// 目标地址用 **Info**：与同一台机器上 hysteria2 节点的
-	// `inbound connection to <target>` 完全对齐（vb 的 sing core 由
-	// sing-box 自己打这行，级别就是 Info）。
-	//
-	// 用 Info 而不是 Debug 的理由：用户排查「某个站点打不开」时，
-	// 最先要确认的就是「目标地址有没有解析对、有没有真的去连」。
-	// 放在 Debug 里意味着排查第一步就得改配置重启，而重启本身会让
-	// 现场消失（连接是断的，重启后重新握手，问题可能不再复现）。
 	log.WithFields(log.Fields{
 		"tag":  n.tag,
 		"user": user,
@@ -184,7 +160,7 @@ func (n *node) handleStream(conn *quicgo.Conn, stream *quicgo.Stream, user strin
 		dst = rate.NewConnRateLimiter(dst, bucket)
 	}
 
-	// 同时监听节点上下文与单条 QUIC 连接上下文：
+	// 同时监听节点上下文与单条连接上下文：
 	// 无论是面板重载关节点，还是单个客户端异常掉线，都能立刻打断阻塞在 dst.Read() 上的下行转发。
 	streamCtx, cancelStream := context.WithCancel(n.ctx)
 	defer cancelStream()
@@ -195,29 +171,15 @@ func (n *node) handleStream(conn *quicgo.Conn, stream *quicgo.Stream, user strin
 }
 
 // flowStream 是 proxyStream / pipeStream 需要的最小流接口。
-//
-// 抽成接口而不是直接用 *quicgo.Stream：后者是具体类型，单测无法构造，
-// 于是「节点关闭能不能打断转发」这件事就永远测不到——而这正是
-// 2026-12-10 那次「面板改配置后节点消失」事故的关键路径。
-// *quicgo.Stream 满足这个接口，调用方无需改动。
+// *fttsubasa.StreamConn 满足这个接口，单测也可用 fakeStream 覆盖节点关闭路径。
 type flowStream interface {
 	io.Reader
 	io.Writer
 	Close() error
-	CancelRead(quicgo.StreamErrorCode)
+	CloseRead() error
 }
 
-// unblockStreamWrite 唤醒可能卡在 QUIC 流控窗口上的 Write。
-//
-// quic-go 的 Stream.Close() 不会唤醒阻塞中的 Write，必须通过设置已过期的
-// WriteDeadline 让它立刻返回，否则下行协程会在对端停读时长期滞留。
-func unblockStreamWrite(stream flowStream) {
-	if wd, ok := stream.(interface{ SetWriteDeadline(time.Time) error }); ok {
-		_ = wd.SetWriteDeadline(time.Now())
-	}
-}
-
-// watchDstOnNodeClose 把目标连接与流写的生命周期挂到 ctx（节点或连接）上。
+// watchDstOnNodeClose 把目标连接与流的生命周期挂到 ctx（节点或连接）上。
 //
 // 返回的 stop 必须在调用方返回前执行（defer），否则协程会泄漏。
 func watchDstOnNodeClose(ctx context.Context, dst io.Closer, stream flowStream) (stop func()) {
@@ -227,9 +189,8 @@ func watchDstOnNodeClose(ctx context.Context, dst io.Closer, stream flowStream) 
 		case <-ctx.Done():
 			_ = dst.Close()
 			if stream != nil {
-				stream.CancelRead(0)
+				_ = stream.CloseRead()
 				_ = stream.Close()
-				unblockStreamWrite(stream)
 			}
 		case <-done:
 		}
@@ -244,7 +205,7 @@ func (n *node) proxyStream(stream flowStream, dst net.Conn, user string) {
 	n.proxyStreamContext(n.ctx, stream, dst, user)
 }
 
-// proxyStreamContext 转发一条流，并监听指定 ctx（节点关闭或单条 QUIC 连接断开）。
+// proxyStreamContext 转发一条流，并监听指定 ctx（节点关闭或单条连接断开）。
 func (n *node) proxyStreamContext(ctx context.Context, stream flowStream, dst net.Conn, user string) {
 	stop := watchDstOnNodeClose(ctx, dst, stream)
 	defer stop()
@@ -263,44 +224,25 @@ func (n *node) pipeStream(stream flowStream, dst net.Conn, user string) {
 		defer wg.Done()
 		written, _ := io.Copy(dst, stream)
 		storage.UpCounter.Add(written)
-		// 上行结束要关掉目标的写方向，让对端看到 EOF；
-		// 直接 Close 会把还可能到达的下行数据一起切断。
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		} else {
 			_ = dst.Close()
 		}
-		stream.CancelRead(0)
+		_ = stream.CloseRead()
 	}()
 	// 目标 → 客户端（下行）
 	go func() {
 		defer wg.Done()
 		written, _ := io.Copy(stream, dst)
 		storage.DownCounter.Add(written)
-		_ = stream.Close()
-		unblockStreamWrite(stream)
+		if cw, ok := stream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = stream.Close()
+		}
 	}()
 	wg.Wait()
-}
-
-// readAddressFrame 从流里读一帧目标地址。
-//
-// 与 sing-box 适配层的 readAddressFrame 完全一致（格式由
-// flowtls.EncodeTarget 定义），两边任何一处走样都会让客户端连不上。
-func readAddressFrame(reader io.Reader) (string, uint16, error) {
-	var lenBuf [2]byte
-	if _, err := io.ReadFull(reader, lenBuf[:]); err != nil {
-		return "", 0, err
-	}
-	frameLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-	if frameLen == 0 || frameLen > 300 {
-		return "", 0, errors.New("flowtls: invalid address frame length")
-	}
-	frame := make([]byte, frameLen)
-	if _, err := io.ReadFull(reader, frame); err != nil {
-		return "", 0, err
-	}
-	return ft.DecodeAddressFrame(frame)
 }
 
 // udpSession 是一条 UDP 会话（一个 session 号对应一个出站 socket）。
@@ -310,10 +252,7 @@ type udpSession struct {
 }
 
 // serveDatagrams 接收 UDP 数据报并按 session 分发。
-//
-// quic-go 的 ReceiveDatagram 是**单消费者**语义，所以这里只有一个循环，
-// 收到后自己按 session 号分发。
-func (n *node) serveDatagrams(conn *quicgo.Conn, user string) {
+func (n *node) serveDatagrams(conn *fttsubasa.Conn, user string) {
 	var (
 		mu       sync.Mutex
 		sessions = make(map[uint32]*udpSession)
@@ -415,14 +354,13 @@ func (n *node) serveDatagrams(conn *quicgo.Conn, user string) {
 	}
 }
 
-// udpReturn 把目标的回包写回 QUIC DATAGRAM。
+// udpReturn 把目标的回包写回 tsubasa 数据报流。
 //
 // 空闲回收靠读超时：UDP 是无连接的，没有 FIN 可以等。
-func (n *node) udpReturn(ctx context.Context, conn *quicgo.Conn, c *net.UDPConn,
+func (n *node) udpReturn(ctx context.Context, conn *fttsubasa.Conn, c *net.UDPConn,
 	id uint32, user string, onDestroy func()) {
 	defer n.wg.Done()
-	// 必须关闭出站 UDP socket：原实现只在连接断开时由外层 defer 关，
-	// 正常 120s 空闲超时退出时从未调 c.Close()，会导致 fd 与临时端口永久泄漏。
+	// 必须关闭出站 UDP socket：避免正常 120s 空闲超时退出时 fd 与临时端口永久泄漏。
 	defer c.Close()
 	defer onDestroy()
 	storage := n.counter.GetCounter(user)
@@ -440,12 +378,11 @@ func (n *node) udpReturn(ctx context.Context, conn *quicgo.Conn, c *net.UDPConn,
 			return // 超时或关闭
 		}
 		out = ft.EncodeServerDatagram(out, id, buf[:nn])
+		// 单包超 MTU 按 UDP 语义静默丢弃，不杀死健康的 UDP 会话。
+		if maxD := conn.MaxDatagram(); maxD > 0 && len(out) > maxD {
+			continue
+		}
 		if err := conn.SendDatagram(out); err != nil {
-			// 单包超 MTU 按 UDP 语义丢弃并继续，不杀死健康的 UDP 会话。
-			var tooLarge *quicgo.DatagramTooLargeError
-			if errors.As(err, &tooLarge) {
-				continue
-			}
 			return
 		}
 		storage.DownCounter.Add(int64(nn))
@@ -453,7 +390,7 @@ func (n *node) udpReturn(ctx context.Context, conn *quicgo.Conn, c *net.UDPConn,
 }
 
 // peerIP 取对端 IP 文本（限速与在线统计要用）。
-func peerIP(conn *quicgo.Conn) string {
+func peerIP(conn *fttsubasa.Conn) string {
 	if addr, ok := conn.RemoteAddr().(*net.UDPAddr); ok {
 		return addr.IP.String()
 	}

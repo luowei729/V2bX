@@ -2,7 +2,6 @@ package flowtls
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"net/netip"
 	"sync"
@@ -15,7 +14,7 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	ft "github.com/luowei729/flowtls"
-	ftquic "github.com/luowei729/flowtls/quic"
+	fttsubasa "github.com/luowei729/flowtls/tsubasa"
 )
 
 // nodeCloseTimeout 是 close() 等待所有协程退出的上限。
@@ -31,7 +30,7 @@ var nodeCloseTimeout = 10 * time.Second
 // node 是一个 FlowTLS 节点（= 一个监听端口 + 一组凭据）。
 type node struct {
 	tag    string
-	server *ftquic.Server
+	server *fttsubasa.Server
 
 	// masq 是同端口的真证书网站（抗主动端口探测）。
 	//
@@ -115,65 +114,29 @@ func (f *Flowtls) AddNode(tag string, info *panel.NodeInfo, config *conf.Options
 		uidMap:     make(map[string]int),
 	}
 
-	// 内层 QUIC 证书：配置了 CertFile/KeyFile（通常与同端口伪装站共用同一张
-	// 真证书）时复用它，这样面板选「允许不安全=否」的客户端才能真正校验证书。
-	// 没有可用证书时留 nil，由库生成运行时自签证书（此时客户端只能选「是」）。
-	// 证书加载失败不阻断节点启动：保持与「伪装站失败不杀节点」一致。
-	var quicTLS *tls.Config
-	if config.CertConfig != nil &&
-		config.CertConfig.CertFile != "" && config.CertConfig.KeyFile != "" {
-		cert, cerr := tls.LoadX509KeyPair(config.CertConfig.CertFile, config.CertConfig.KeyFile)
-		if cerr != nil {
-			log.WithField("tag", tag).Warn("flowtls: 加载内层 QUIC 证书失败，回落自签名证书: ", cerr)
-		} else {
-			quicTLS = &tls.Config{
-				Certificates: []tls.Certificate{cert},
-				NextProtos:   []string{ftquic.ALPN},
-				MinVersion:   tls.VersionTLS13,
-			}
-		}
-	}
-
-	srv, err := ftquic.NewServer(ftquic.ServerOptions{
+	// tsubasa 内层不再使用 QUIC/TLS（外层 AES-128-GCM 已完成逐包加密与鉴权），
+	// 同端口真证书仍由下方的 startMasquerade 独立用于抗主动端口探测。
+	srv, err := fttsubasa.NewServer(fttsubasa.ServerOptions{
 		FlowTLS: ft.ServerConfig{
 			Listen:    netip.AddrPortFrom(addr, port),
 			Handshake: ft.HandshakeSymbolic,
 			// 凭据由面板下发：允许零用户启动，随后 AddUsers 逐个加。
-			// 不加这个开关会被协议层拒绝启动（静态配置必须写密码）。
 			DynamicUsers: true,
-			// ISNMark=0 表示两端各自从 password 派生，部署间自动不同；
-			// 面板填了具体值就按填的来（与已冻结的部署对齐）。
+			// ISNMark=0 表示两端各自从 password 派生，部署间自动不同。
 			ISNMark: info.Flowtls.ISNMark,
 			// 传输层日志直接进 V2bX 的 logrus：受 Log.Level 控制。
 			Logger: &logrusLogger{tag: tag},
 		},
-		TLS: quicTLS,
-		// 与 hysteria2 同一对：up 限本端发送，down 回给客户端限它的发送。
-		SendBPS:    mbpsToBPS(info.Flowtls.UpMbps),
-		ReceiveBPS: mbpsToBPS(info.Flowtls.DownMbps),
-		// OnStats 每 2 秒回调一次 QUIC 路径统计。
-		//
-		// **必须接**：这是排查「慢」与「丢包」的唯一数据源 ——
-		// rtt/srtt 看链路，cwnd/inflight 看窗口是否被压住，
-		// lost/loss_pct 看真实丢包，win_cap 看 Brutal 协商到了多少。
-		//
-		// 字段名与格式**逐字对齐 sing-box 适配层**（见其 inbound.go 的
-		// onStats）：同一个协议在两个宿主里日志长得不一样，运维就得
-		// 学两套，而这两处本来是同一次统计。
-		//
-		// **不做任何节流，每次回调都打**。debug 的用途就是实时观察，
-		// 一旦按「变化阈值」过滤，恰好会把「缓慢恶化」这类最需要看的
-		// 过程滤掉（每 2 秒只变 1ms，十分钟后 RTT 翻倍——每一条都被判成
-		// 「没超过阈值」）。同理也不能「每 N 次打一次」：那会在故障瞬间
-		// 正好遇到采样。日志量靠**级别**控制（默认 error 时这行不产生），
-		// 不靠内容过滤。
-		OnStats: func(s ftquic.PathStats) {
+		// up_mbps 作为可选发送速率上限；0 表示交由 cc.Estimator 自动探测。
+		SendBPS: mbpsToBPS(info.Flowtls.UpMbps),
+		// OnStats 每 2 秒回调一次 tsubasa 路径统计，字段与 sing-box 适配层逐字对齐。
+		OnStats: func(s fttsubasa.PathStats) {
 			log.WithField("tag", tag).Debugf(
-				"flowtls: QUIC 路径统计 peer=%s rtt=%v srtt=%v cwnd=%d inflight=%d "+
-					"sent=%d lost=%d loss_pct=%d win_cap=%d conns=%d",
+				"flowtls: tsubasa 路径统计 peer=%s rtt=%v min_rtt=%v btlbw=%d inflight=%d "+
+					"sent=%d lost=%d loss_pct=%d repairs=%d rebuilt=%d conns=%d",
 				s.Remote, s.RTT.Round(time.Millisecond), s.SmoothedRTT.Round(time.Millisecond),
-				s.Cwnd, s.InFlight, s.SentPackets, s.LostPackets,
-				s.LossPct, s.WinCap, s.Conns)
+				s.BtlBw, s.InFlight, s.SentPackets, s.LostPackets,
+				s.LossPct, s.RepairsSent, s.Rebuilt, s.Conns)
 		},
 	})
 	if err != nil {
