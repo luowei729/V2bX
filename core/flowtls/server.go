@@ -2,6 +2,7 @@ package flowtls
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -273,13 +274,14 @@ func (n *node) serveDatagrams(conn *fttsubasa.Conn, user string) {
 
 	storage := n.counter.GetCounter(user)
 
+	defrag := ft.NewUDPDefragger()
 	for {
 		data, err := conn.ReceiveDatagram(n.ctx)
 		if err != nil {
 			return
 		}
-		id, targetFrame, payload, ok := ft.ParseClientDatagram(data)
-		if !ok {
+		id, targetFrame, payload, ready := defrag.Feed(data)
+		if !ready {
 			continue
 		}
 		host, port, derr := ft.DecodeAddressFrame(targetFrame)
@@ -289,6 +291,12 @@ func (n *node) serveDatagrams(conn *fttsubasa.Conn, user string) {
 		if _, reject := n.checkLimit(user, peerIP(conn), false); reject {
 			continue
 		}
+		// 每次按本包目标地址解析，支持单会话向不同目标发包（FullCone / 透明代理）。
+		raddr, rerr := net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+		if rerr != nil {
+			continue
+		}
+
 		mu.Lock()
 		sess, exists := sessions[id]
 		if !exists {
@@ -296,17 +304,16 @@ func (n *node) serveDatagrams(conn *fttsubasa.Conn, user string) {
 				mu.Unlock()
 				continue
 			}
-			// 先解锁再执行阻塞 DNS 解析与 UDP 拨号，避免慢 DNS 锁死整条连接的 UDP 回收与分发。
+			// 先解锁再创建出站 socket，避免阻塞锁死整条连接的 UDP 回收与分发。
 			mu.Unlock()
-			raddr, rerr := net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(int(port))))
-			if rerr != nil {
-				continue
-			}
-			// 用 DialUDP 而不是 ListenUDP：只有已连接的 socket 才能保证
-			// 「只收这个对端的包」，否则任意来源都能往会话里灌数据。
-			c, cerr := net.DialUDP("udp", nil, raddr)
+			// 使用未连接双栈 UDP socket（回落 udp4）：允许同一会话向多目标发包，
+			// 并接收任意远端发来的 FullCone 回包，把真实源地址透传回客户端。
+			c, cerr := net.ListenUDP("udp", nil)
 			if cerr != nil {
-				continue
+				c, cerr = net.ListenUDP("udp4", nil)
+				if cerr != nil {
+					continue
+				}
 			}
 
 			mu.Lock()
@@ -345,7 +352,7 @@ func (n *node) serveDatagrams(conn *fttsubasa.Conn, user string) {
 		} else {
 			mu.Unlock()
 		}
-		if wn, werr := sess.conn.Write(payload); werr != nil {
+		if wn, werr := sess.conn.WriteToUDP(payload, raddr); werr != nil {
 			log.WithFields(log.Fields{"tag": n.tag}).Debug("flowtls: UDP 发送失败: ", werr)
 		} else if wn > 0 {
 			// 上行 UDP 流量计入用户上行统计，避免 UDP 上行漏计费。
@@ -354,7 +361,7 @@ func (n *node) serveDatagrams(conn *fttsubasa.Conn, user string) {
 	}
 }
 
-// udpReturn 把目标的回包写回 tsubasa 数据报流。
+// udpReturn 把任意目标的回包（携带真实远端源地址）经透明分片写回 tsubasa 数据报流。
 //
 // 空闲回收靠读超时：UDP 是无连接的，没有 FIN 可以等。
 func (n *node) udpReturn(ctx context.Context, conn *fttsubasa.Conn, c *net.UDPConn,
@@ -365,7 +372,6 @@ func (n *node) udpReturn(ctx context.Context, conn *fttsubasa.Conn, c *net.UDPCo
 	defer onDestroy()
 	storage := n.counter.GetCounter(user)
 	buf := make([]byte, 65535)
-	var out []byte
 	for {
 		select {
 		case <-ctx.Done():
@@ -373,16 +379,19 @@ func (n *node) udpReturn(ctx context.Context, conn *fttsubasa.Conn, c *net.UDPCo
 		default:
 		}
 		_ = c.SetReadDeadline(time.Now().Add(n.udpTimeout))
-		nn, err := c.Read(buf)
+		nn, src, err := c.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			return // 超时或关闭
 		}
-		out = ft.EncodeServerDatagram(out, id, buf[:nn])
-		// 单包超 MTU 按 UDP 语义静默丢弃，不杀死健康的 UDP 会话。
-		if maxD := conn.MaxDatagram(); maxD > 0 && len(out) > maxD {
+		srcFrame, ferr := ft.EncodeAddressFrame(netip.AddrPortFrom(src.Addr().Unmap(), src.Port()))
+		if ferr != nil {
 			continue
 		}
-		if err := conn.SendDatagram(out); err != nil {
+		if err := conn.SendUDP(id, srcFrame, buf[:nn]); err != nil {
+			// 仅超最大分片上限时按 UDP 语义静默丢弃，不杀死健康会话；底层连接关闭则立即退出。
+			if errors.Is(err, fttsubasa.ErrDatagramTooLarge) {
+				continue
+			}
 			return
 		}
 		storage.DownCounter.Add(int64(nn))
