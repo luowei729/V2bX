@@ -134,10 +134,10 @@ func (f *Flowtls) AddNode(tag string, info *panel.NodeInfo, config *conf.Options
 		OnStats: func(s fttsubasa.PathStats) {
 			log.WithField("tag", tag).Debugf(
 				"flowtls: tsubasa 路径统计 peer=%s rtt=%v min_rtt=%v btlbw=%d inflight=%d "+
-					"sent=%d lost=%d loss_pct=%d repairs=%d rebuilt=%d conns=%d",
+					"sent=%d lost=%d loss_pct=%d repairs=%d rebuilt=%d conns=%d mode=%s knee=%d",
 				s.Remote, s.RTT.Round(time.Millisecond), s.SmoothedRTT.Round(time.Millisecond),
 				s.BtlBw, s.InFlight, s.SentPackets, s.LostPackets,
-				s.LossPct, s.RepairsSent, s.Rebuilt, s.Conns)
+				s.LossPct, s.RepairsSent, s.Rebuilt, s.Conns, s.Mode, s.Knee)
 		},
 	})
 	if err != nil {
