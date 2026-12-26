@@ -150,11 +150,12 @@ func (f *Flowtls) AddNode(tag string, info *panel.NodeInfo, config *conf.Options
 	n.wg.Add(1)
 	go n.acceptLoop()
 
-	// 同端口真证书网站：让「TCP 握手 + TLS 握手」看起来是普通 web 服务。
-	//
-	// 位置放在隧道就绪之后：伪装站失败**不应**导致节点起不来，
-	// 否则一个证书路径写错就把整台机器的代理打挂。
-	n.startMasquerade(listenIP, port, config.CertConfig)
+	// 同端口真证书网站（方案 B 必选）：内核原生完成三次握手，首条 ClientHello
+	// 经 n.server.TakeoverClientHello 校验 HMAC 命中后静默移交 FlowTLS，未命中则展示伪装站。
+	if err := n.startMasquerade(listenIP, port, config.CertConfig); err != nil {
+		n.close()
+		return err
+	}
 
 	// **注册必须放在伪装站启动之后**。
 	//
@@ -179,32 +180,22 @@ func (f *Flowtls) AddNode(tag string, info *panel.NodeInfo, config *conf.Options
 	return nil
 }
 
-// startMasquerade 在同一个端口起一个真证书 HTTPS 站点。
+// startMasquerade 在同一个端口起一个真证书 HTTPS 站点，并接入方案 B 的 ClientHello 静默接管。
 //
-// 不做这件事的后果：主动探测方连上端口后看到「TCP 能连、TLS 不应答」，
-// 这是最直接的代理特征。伪包已被防火墙 DROP，剩下的连接落到这里，
-// 于是探测方看到的是一个正常的 nginx 首页。
-//
-// 默认页就是内置的 nginx 欢迎页（见 flowtls/web/index.html）：
-// 用自建页面反而会成为跨部署的公开指纹。
-//
-// 失败只记日志：证书缺失/端口被占用都是常见情况，
-// 节点继续只跑隧道，与没有伪装站时行为一致。
-func (n *node) startMasquerade(host string, port uint16, cert *conf.CertConfig) {
+// 方案 B 不再依赖 SYN ISN 标记，所有新连接的三次握手由本伪装站的内核 TCP 栈完成，
+// 因此证书缺失或端口监听失败必须直接返回错误。
+func (n *node) startMasquerade(host string, port uint16, cert *conf.CertConfig) error {
 	if cert == nil || cert.CertFile == "" || cert.KeyFile == "" {
-		log.WithField("tag", n.tag).
-			Warn("flowtls: 未配置 CertFile/KeyFile，跳过同端口伪装站（主动探测可直接识别）")
-		return
+		return fmt.Errorf("flowtls: 未配置 CertFile/KeyFile，方案 B 必须开启同端口伪装站")
 	}
 
 	masq, err := ft.NewMasquerade(host, port, ft.MasqueradeConfig{
 		CertificatePath: cert.CertFile,
 		KeyPath:         cert.KeyFile,
+		Takeover:        n.server.TakeoverClientHello,
 	}, &logrusLogger{tag: n.tag})
 	if err != nil {
-		log.WithField("tag", n.tag).
-			Warnf("flowtls: 伪装站启动失败（节点仍可用，但端口探测会暴露）: %v", err)
-		return
+		return fmt.Errorf("flowtls: 伪装站启动失败: %w", err)
 	}
 
 	n.masq = masq
@@ -213,6 +204,7 @@ func (n *node) startMasquerade(host string, port uint16, cert *conf.CertConfig) 
 		defer n.wg.Done()
 		masq.Serve()
 	}()
+	return nil
 }
 
 // DelNode 关闭节点并停止其所有会话。
