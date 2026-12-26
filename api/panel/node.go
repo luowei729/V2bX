@@ -133,9 +133,10 @@ type AnyTlsNode struct {
 // ISNMark 为 0 表示两端各自从 password 派生（推荐值）。
 type FlowtlsNode struct {
 	CommonNode
-	UpMbps   int    `json:"up_mbps"`
-	DownMbps int    `json:"down_mbps"`
-	ISNMark  uint16 `json:"isn_mark"`
+	UpMbps    int    `json:"up_mbps"`
+	DownMbps  int    `json:"down_mbps"`
+	ISNMark   uint16 `json:"isn_mark"`
+	Transport string `json:"transport,omitempty"`
 }
 
 type HysteriaNode struct {

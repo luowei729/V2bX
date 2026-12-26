@@ -39,7 +39,8 @@ type node struct {
 	// 关掉时不需要重启也能被探测到不同，所以不能只在一侧实现。
 	//
 	// 没有证书时保持 nil（只跑隧道），有证书且有站点就 Serve。
-	masq *ft.Masquerade
+	masq   *ft.Masquerade
+	h3Masq *h3Masquerade
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -204,6 +205,17 @@ func (n *node) startMasquerade(host string, port uint16, cert *conf.CertConfig) 
 		defer n.wg.Done()
 		masq.Serve()
 	}()
+
+	// 同端口叠加真实 HTTP/3 伪装站：未认证 UDP 探测报文（如 curl --http3）经
+	// MasqueradePacketConn 分流给 quic-go/http3，与上方 TCP HTTPS 共用同一份真证书。
+	if pconn := n.server.MasqueradePacketConn(); pconn != nil {
+		h3m, h3err := startH3Masquerade(pconn, cert.CertFile, cert.KeyFile, n.tag)
+		if h3err != nil {
+			log.WithField("tag", n.tag).Warnf("flowtls(h3): 同端口 HTTP/3 伪装站启动失败（不影响隧道）: %v", h3err)
+		} else {
+			n.h3Masq = h3m
+		}
+	}
 	return nil
 }
 
@@ -225,6 +237,9 @@ func (n *node) close() {
 		n.cancel()
 	}
 	// 先关伪装站：它只是隧道的外壳，留着会占住端口让重建失败。
+	if n.h3Masq != nil {
+		n.h3Masq.Close()
+	}
 	if n.masq != nil {
 		n.masq.Close()
 	}
